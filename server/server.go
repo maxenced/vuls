@@ -85,6 +85,12 @@ func (h *VulsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	keep, err := keptCves(req.URL.Query())
+	if err != nil {
+		logging.Log.Error(err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	contentType := req.Header.Get("Content-Type")
 	mediatype, _, err := mime.ParseMediaType(contentType)
@@ -183,6 +189,11 @@ func (h *VulsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	nFiltered := 0
 	logging.Log.Infof("%s: total %d CVEs detected", r.FormatServerName(), len(r.ScannedCves))
 
+	// The CVEs the request keeps go through none of the filters below: a CVE
+	// published days ago often has no CVSS score yet, and -cvss-over counts it
+	// as 0.
+	kept := detectedKept(r.ScannedCves, keep)
+
 	if 0 < config.Conf.CvssScoreOver {
 		r.ScannedCves, nFiltered = r.ScannedCves.FilterByCvssOver(config.Conf.CvssScoreOver)
 		logging.Log.Infof("%s: %d CVEs filtered by --cvss-over=%g", r.FormatServerName(), nFiltered, config.Conf.CvssScoreOver)
@@ -201,6 +212,11 @@ func (h *VulsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if config.Conf.IgnoreUnfixed {
 		r.ScannedCves, nFiltered = r.ScannedCves.FilterUnfixed(config.Conf.IgnoreUnfixed)
 		logging.Log.Infof("%s: %d CVEs filtered by --ignore-unfixed", r.FormatServerName(), nFiltered)
+	}
+
+	if len(keep) > 0 {
+		restored := restoreKept(r.ScannedCves, kept)
+		logging.Log.Infof("%s: %d of %d kept CVEs detected, %d put back after the filters", r.FormatServerName(), len(kept), len(keep), restored)
 	}
 
 	// report
