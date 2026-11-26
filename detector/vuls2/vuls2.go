@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/xerrors"
 
+	microsoftwindows "github.com/MaineK00n/go-microsoft-version/windows"
 	attackTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/attack"
 	kindTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/attack/kind"
 	capecTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/capec"
@@ -25,6 +26,7 @@ import (
 	dataTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/data"
 	criteriaTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/data/detection/condition/criteria"
 	criterionTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/data/detection/condition/criteria/criterion"
+	vcAffectedTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/data/detection/condition/criteria/criterion/versioncriterion/affected"
 	vcAffectedRangeTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/data/detection/condition/criteria/criterion/versioncriterion/affected/range"
 	vcFixStatusTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/data/detection/condition/criteria/criterion/versioncriterion/fixstatus"
 	vcPackageTypes "github.com/MaineK00n/vuls-data-update/pkg/extract/types/data/detection/condition/criteria/criterion/versioncriterion/package"
@@ -1565,12 +1567,143 @@ func prunePkgCriteria(c criteriaTypes.FilteredCriteria) (criteriaTypes.FilteredC
 	return pruned, nil
 }
 
+// patchedByBuild reports whether the build of a Windows host already fixes a
+// Microsoft condition. Such a condition is OR(fixed-build criterions, AND(KB
+// criterions)): as soon as the host sends a single KB, the KB branch is
+// evaluated, and a KB missing from its list (a Defender update alone does
+// it) reports a CVE its build fixed years ago. The build is the stronger
+// evidence: when the condition has a fixed-build criterion on the host's own
+// OS product and the build does not match it, the KB branch is not used.
+// A condition with no such criterion (bulletins before 2017, products the
+// build says nothing about) keeps its KB detection.
+// A criterion that did not accept is evidence only when it could compare: the
+// host build and the fixed build both carry a revision, on the same build.
+// Otherwise the comparison ignores the revision (10.0.20348 equals
+// 10.0.20348.5870, as a systeminfo.exe scan without UBR reports it), or fails
+// without an error, and the criterion does not accept either.
+// Only Windows Server releases: standaloneKBs, the updates a build does not
+// bring, was listed for them alone. A Windows 10 or 11 host keeps its KB
+// detection.
+// The criteria must be the unpruned ones: pruning drops the version
+// criterions that did not accept, which are the evidence here.
+func patchedByBuild(e ecosystemTypes.Ecosystem, ca criteriaTypes.FilteredCriteria, scanned scanTypes.ScanResult) bool {
+	if e != ecosystemTypes.EcosystemTypeMicrosoft || !strings.HasPrefix(scanned.Release, "Windows Server") {
+		return false
+	}
+
+	// The OS release goes in as a synthetic package carrying the build (see
+	// preConvertPkgs): without it the host sent no build to compare.
+	var (
+		osIndexes []int
+		builds    []microsoftwindows.Version
+	)
+	for i, p := range scanned.OSPackages {
+		if p.Name != scanned.Release {
+			continue
+		}
+		build, ok := fullBuild(p.Version)
+		if !ok {
+			continue
+		}
+		osIndexes = append(osIndexes, i)
+		builds = append(builds, build)
+	}
+	if len(osIndexes) == 0 {
+		return false
+	}
+
+	compared := false
+	for _, cn := range ca.Criterions {
+		if cn.Criterion.Type != criterionTypes.CriterionTypeVersion || cn.Criterion.Version == nil || !cn.Criterion.Version.Vulnerable {
+			continue
+		}
+		p := cn.Criterion.Version.Package
+		if p.Type != vcPackageTypes.PackageTypeBinary || p.Binary == nil || p.Binary.Name != scanned.Release {
+			continue
+		}
+		for _, index := range cn.Accepts.Version {
+			if slices.Contains(osIndexes, index) {
+				// The build is affected: the condition stands as it is.
+				return false
+			}
+		}
+		if comparableFixedBuild(cn.Criterion.Version.Affected, builds) {
+			compared = true
+		}
+	}
+	return compared
+}
+
+// fullBuild parses a Windows build with its revision (10.0.20348.2227).
+func fullBuild(s string) (microsoftwindows.Version, bool) {
+	v, err := microsoftwindows.NewVersion(s)
+	if err != nil || v.Revision == nil {
+		return microsoftwindows.Version{}, false
+	}
+	return v, true
+}
+
+// comparableFixedBuild reports whether a fixed-build criterion was compared
+// with one of the host builds: its bound has a revision, on the same
+// major.minor.build as that host build.
+func comparableFixedBuild(affected *vcAffectedTypes.Affected, builds []microsoftwindows.Version) bool {
+	if affected == nil || affected.Type != vcAffectedRangeTypes.RangeTypeMicrosoftWindows {
+		return false
+	}
+	for _, r := range affected.Range {
+		bound, ok := fullBuild(r.LessThan)
+		if !ok {
+			continue
+		}
+		if slices.ContainsFunc(builds, func(b microsoftwindows.Version) bool {
+			return b.Major == bound.Major && b.Minor == bound.Minor && b.Build == bound.Build
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+// standaloneKBs are the Windows updates installed apart from the cumulative
+// ones: the build of a host says nothing about them, so a condition its build
+// fixes still reports them when they are missing (see patchedByBuild). Found
+// among the KBs CVRF gives next to a fixed build on Windows Server 2016 to
+// 2025, as the ones Microsoft does not title "Cumulative Update" and that no
+// cumulative update supersedes.
+// Listed on 2026-11-26 from the vuls2 nightly db: the KB criterions of the
+// conditions with a fixed build in `vuls db search package --content
+// detections microsoft "Windows Server 2016" ... "Windows Server 2025 (Server
+// Core installation)"`, then their titles and supersedence in `vuls db search
+// kb-info`. A standalone update released since is missing: list it again.
+var standaloneKBs = map[string]struct{}{
+	// Secure Boot DBX updates (5012170 supersedes 4535680).
+	"4535680": {},
+	"5012170": {},
+	// Windows Recovery Environment updates of Windows Server 2022, each
+	// superseding the one before.
+	"5034439": {},
+	"5042322": {},
+	"5046399": {},
+	// Servicing stack updates of Windows Server 2016.
+	"5043124": {},
+	"5122874": {},
+	"5126649": {},
+	// Security updates of Windows Server 2022 Datacenter: Azure Edition that
+	// are not cumulative.
+	"5070892": {},
+	"5074353": {},
+	"5123303": {},
+}
+
 // walkPkgCriteria evaluates a package/KB condition: prunePkgCriteria drops the
 // branches whose criterions did not accept (the AND/OR gate over detect-time
 // accepts), then the pruned tree is walked for package statuses and KB IDs.
 // The cpe-ecosystem counterpart is walkCPECriteria, which prunes on
 // evaluability instead and judges accepts during its own walk.
+// A Microsoft condition the host's build already fixes reports no KB but the
+// standalone ones, see patchedByBuild and standaloneKBs.
 func walkPkgCriteria(e ecosystemTypes.Ecosystem, sourceID sourceTypes.SourceID, ca criteriaTypes.FilteredCriteria, tag segmentTypes.DetectionTag, scanned scanTypes.ScanResult) ([]packStatus, []string, error) {
+	skipKBs := patchedByBuild(e, ca, scanned)
 	pruned, err := prunePkgCriteria(ca)
 	if err != nil {
 		return nil, nil, xerrors.Errorf("Failed to prune criteria. err: %w", err)
@@ -1657,6 +1790,9 @@ func walkPkgCriteria(e ecosystemTypes.Ecosystem, sourceID sourceTypes.SourceID, 
 				}
 			case criterionTypes.CriterionTypeKB:
 				if cn.Criterion.KB == nil || (!cn.Accepts.KB.Covered && !cn.Accepts.KB.Unapplied) {
+					continue
+				}
+				if _, standalone := standaloneKBs[cn.Criterion.KB.KBID]; skipKBs && !standalone {
 					continue
 				}
 				kbIDs = append(kbIDs, cn.Criterion.KB.KBID)

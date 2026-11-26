@@ -18,6 +18,7 @@ var (
 	PreConvertCPEs   = preConvertCPEs
 	PostConvert      = postConvert
 	PrunePkgCriteria = prunePkgCriteria
+	PatchedByBuild   = patchedByBuild
 	Enrich           = enrich
 	EnrichCTI        = enrichCTI
 
