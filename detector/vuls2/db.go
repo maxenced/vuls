@@ -44,8 +44,7 @@ func newDBConfig(vuls2Conf config.Vuls2Conf, noProgress, withCache bool) (*sessi
 	}
 
 	if willDownload {
-		logging.Log.Infof("Fetching vuls2 db. repository: %s", vuls2Conf.Repository)
-		if err := fetch.Fetch(fetch.WithRepository(vuls2Conf.Repository), fetch.WithDBPath(vuls2Conf.Path), fetch.WithNoProgress(noProgress)); err != nil {
+		if err := fetchDB(vuls2Conf, noProgress); err != nil {
 			return nil, xerrors.Errorf("Failed to fetch vuls2 db. err: %w", err)
 		}
 	}
@@ -87,56 +86,67 @@ func newDBConfig(vuls2Conf config.Vuls2Conf, noProgress, withCache bool) (*sessi
 	}, nil
 }
 
+// fetchDB downloads the repository's db to vuls2Conf.Path. fetch writes a
+// temporary file next to the db and renames it into place, so whoever holds the
+// old file open keeps reading it until they close it.
+func fetchDB(vuls2Conf config.Vuls2Conf, noProgress bool) error {
+	logging.Log.Infof("Fetching vuls2 db. repository: %s", vuls2Conf.Repository)
+	return fetch.Fetch(fetch.WithRepository(vuls2Conf.Repository), fetch.WithDBPath(vuls2Conf.Path), fetch.WithNoProgress(noProgress))
+}
+
 // hasNewerRemote reports whether the repository holds a db other than the one on
 // disk, comparing the manifest digest that fetch recorded in the local db's
-// metadata against the digest the repository's reference resolves to now.
+// metadata against the digest the repository's reference resolves to now, and
+// returns that remote digest too. The digest is empty when the registry was not
+// asked.
 //
-// shouldDownload can only tell that the local db is old enough to be worth
-// checking: it goes by timestamps, and the nightly db's LastModified is the
+// shouldDownload goes by timestamps, and the nightly db's LastModified is the
 // night it was built, so a db past the staleness window looks due on every
-// check until something replaces it. Downloading on that alone re-fetches
-// gigabytes on every check even when the tag has not moved. Resolving the
-// manifest costs one request, so it is worth asking before spending a download.
-func hasNewerRemote(ctx context.Context, vuls2Conf config.Vuls2Conf) (bool, error) {
+// check until something replaces it, while one rebuilt within the window looks
+// current for hours. Resolving the manifest costs one request, which is why a
+// server (through shouldRefresh) asks this on every check instead.
+func hasNewerRemote(ctx context.Context, vuls2Conf config.Vuls2Conf) (string, bool, error) {
 	sesh, err := (&session.Config{
 		Type:    "boltdb",
 		Path:    vuls2Conf.Path,
 		Options: session.StorageOptions{BoltDB: &bolt.Options{ReadOnly: true}},
 	}).New()
 	if err != nil {
-		return false, xerrors.Errorf("Failed to new vuls2 db connection. path: %s, err: %w", vuls2Conf.Path, err)
+		return "", false, xerrors.Errorf("Failed to new vuls2 db connection. path: %s, err: %w", vuls2Conf.Path, err)
 	}
 
 	if err := sesh.Storage().Open(); err != nil {
-		return false, xerrors.Errorf("Failed to open vuls2 db. path: %s, err: %w", vuls2Conf.Path, err)
+		return "", false, xerrors.Errorf("Failed to open vuls2 db. path: %s, err: %w", vuls2Conf.Path, err)
 	}
 	defer sesh.Storage().Close()
 
 	metadata, err := sesh.Storage().GetMetadata()
 	if err != nil {
-		return false, xerrors.Errorf("Failed to get vuls2 db metadata. path: %s, err: %w", vuls2Conf.Path, err)
+		return "", false, xerrors.Errorf("Failed to get vuls2 db metadata. path: %s, err: %w", vuls2Conf.Path, err)
 	}
 	if metadata == nil || metadata.Digest == nil {
 		// A db that was built locally rather than fetched carries no digest, so
-		// there is nothing to compare it by and the repository's db counts as
-		// the newer one.
-		return true, nil
+		// there is nothing to compare it by. It is reported as newer without
+		// asking the registry, and the empty digest tells the caller that the
+		// comparison did not happen: Reload then lets shouldDownload decide.
+		return "", true, nil
 	}
 
 	repo, err := remote.NewRepository(vuls2Conf.Repository)
 	if err != nil {
-		return false, xerrors.Errorf("Failed to create client for %s. err: %w", vuls2Conf.Repository, err)
+		return "", false, xerrors.Errorf("Failed to create client for %s. err: %w", vuls2Conf.Repository, err)
 	}
 	if repo.Reference.Reference == "" {
-		return false, xerrors.Errorf("unexpected repository format. expected: %q, actual: %q", []string{"<repository>@<digest>", "<repository>:<tag>", "<repository>:<tag>@<digest>"}, vuls2Conf.Repository)
+		return "", false, xerrors.Errorf("unexpected repository format. expected: %q, actual: %q", []string{"<repository>@<digest>", "<repository>:<tag>", "<repository>:<tag>@<digest>"}, vuls2Conf.Repository)
 	}
 
 	desc, err := repo.Resolve(ctx, repo.Reference.Reference)
 	if err != nil {
-		return false, xerrors.Errorf("Failed to resolve %s. err: %w", vuls2Conf.Repository, err)
+		return "", false, xerrors.Errorf("Failed to resolve %s. err: %w", vuls2Conf.Repository, err)
 	}
 
-	return desc.Digest.String() != *metadata.Digest, nil
+	digest := desc.Digest.String()
+	return digest, digest != *metadata.Digest, nil
 }
 
 func shouldDownload(vuls2Conf config.Vuls2Conf, now time.Time) (bool, error) {

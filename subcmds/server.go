@@ -21,11 +21,11 @@ import (
 )
 
 const (
-	// dbRefreshInterval is how often the server re-checks whether a newer vuls2
-	// db is due. Whether one actually gets downloaded is decided per check
-	// against the db's own metadata, so this only sets how promptly a due
-	// refresh is noticed.
-	dbRefreshInterval = 1 * time.Hour
+	// dbRefreshInterval is how often the server asks the repository whether it
+	// holds a db other than the one being served. Each check is one manifest
+	// resolve and a download only follows when the digest moved, so this bounds
+	// how long a newly published db waits before it is fetched.
+	dbRefreshInterval = 15 * time.Minute
 
 	// dbRetryInterval is how long the server waits before retrying a vuls2 db it
 	// has not managed to open yet, during startup. It bounds the retry rate of a

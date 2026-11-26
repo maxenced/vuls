@@ -197,8 +197,8 @@ func Test_hasNewerRemote(t *testing.T) {
 	}{
 		{
 			// A db that was built locally rather than fetched has no digest to
-			// compare, so the repository's db counts as newer and this answers
-			// without reaching the registry.
+			// compare, so this answers newer without reaching the registry, and
+			// the empty digest tells Reload that nothing was compared.
 			name:       "no digest recorded",
 			writeDB:    true,
 			repository: "ghcr.io/vulsio/vuls-nightly-db:nightly",
@@ -234,12 +234,17 @@ func Test_hasNewerRemote(t *testing.T) {
 				}
 			}
 
-			got, err := vuls2.HasNewerRemote(context.Background(), conf)
+			digest, got, err := vuls2.HasNewerRemote(context.Background(), conf)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("hasNewerRemote() error = %v, wantErr %v", err, tt.wantErr)
 			}
 			if got != tt.want {
 				t.Errorf("hasNewerRemote() = %v, want %v", got, tt.want)
+			}
+			// None of these reaches the registry, and Reload reads an empty
+			// digest as "not compared": a digest here would be made up.
+			if digest != "" {
+				t.Errorf("hasNewerRemote() digest = %q, want empty: the registry was not asked", digest)
 			}
 		})
 	}

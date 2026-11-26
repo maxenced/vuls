@@ -2,6 +2,7 @@ package vuls2
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,6 +11,17 @@ import (
 	"github.com/future-architect/vuls/config"
 	"github.com/future-architect/vuls/logging"
 )
+
+// fetchRetryDelay is how long Reload waits before downloading again a db whose
+// fetch failed. A failure tends to repeat — a db of another schema version is
+// downloaded in full only to be rejected, every time — and nothing on disk
+// changes after one, so without this every check would see the same digest as
+// new and spend gigabytes on it again.
+const fetchRetryDelay = 1 * time.Hour
+
+// resolveTimeout bounds asking the repository which digest its tag points to:
+// one small request, made on every tick.
+const resolveTimeout = 30 * time.Second
 
 // SharedDB owns the vuls2 db's lifecycle for a server process: it downloads the
 // db, keeps it current in the background, and hands each request a session that
@@ -41,10 +53,29 @@ type SharedDB struct {
 	conf       config.Vuls2Conf
 	noProgress bool
 
-	// mu guards ready. Nothing else here is mutable: Prepare and Run are one
-	// goroutine, and requests only read conf.
+	// failed is the last fetch that did not complete, and reopen says that a
+	// fetch put a new db in place that OpenLocal then failed to adopt. Only
+	// Prepare and Run touch them, and they are one goroutine.
+	failed failedFetch
+	reopen bool
+
+	// mu guards ready. Requests only read conf, and nothing else they reach is
+	// mutable.
 	mu    sync.Mutex
 	ready bool
+}
+
+// failedFetch records which remote db a fetch failed on, and when.
+type failedFetch struct {
+	digest string
+	at     time.Time
+}
+
+// holds reports whether fetching digest should wait: it is the db whose fetch
+// last failed, and fetchRetryDelay has not passed since. Any other digest is a
+// db published since, which may well fetch fine, so it does not wait.
+func (f failedFetch) holds(digest string, now time.Time) bool {
+	return !f.at.IsZero() && f.digest == digest && now.Before(f.at.Add(fetchRetryDelay))
 }
 
 // NewSharedDB returns a SharedDB with no db adopted yet. Nothing is fetched or
@@ -95,61 +126,14 @@ func (d *SharedDB) Acquire() *Session {
 // answers requests as soon as it starts, instead of going without answering
 // anything for the length of a multi-gigabyte fetch. Bringing it up to date is
 // then the refresher's job, and happens with requests being served throughout.
+//
+// It records the db's digest for the reports requests will produce and marks it
+// ready. Reload goes through here too once a fetch has put a new db in place.
 func (d *SharedDB) OpenLocal() error {
 	// SkipUpdate is what tells newDBConfig to open whatever is there and to
 	// refuse rather than download when it is missing or the wrong schema.
 	conf := d.conf
 	conf.SkipUpdate = true
-	return d.adopt(conf)
-}
-
-// Reload brings the db up to date, downloading it if one is due, and adopts it
-// for subsequent requests. The db already on disk keeps serving for the whole
-// fetch, and keeps serving if the fetch fails — a refresh that cannot complete
-// must not take a working db away.
-//
-// Only Prepare and Run call this, so at most one fetch is ever in flight.
-func (d *SharedDB) Reload(ctx context.Context) error {
-	willDownload, err := shouldDownload(d.conf, time.Now())
-	if err != nil {
-		return xerrors.Errorf("Failed to check whether to download vuls2 db. err: %w", err)
-	}
-
-	// With a db already serving, spend a manifest resolve before spending a
-	// download: shouldDownload goes by timestamps alone, so a nightly db that
-	// has not been rebuilt looks due on every check for as long as it lives.
-	// With no db yet there is nothing to compare and nothing to serve either
-	// way, so go straight to fetching one.
-	if willDownload && d.Ready() {
-		switch newer, err := hasNewerRemote(ctx, d.conf); {
-		case err != nil:
-			// A repository this process cannot resolve is one it cannot download
-			// gigabytes from either, so keep serving and retry on the next check
-			// rather than starting a fetch that is unlikely to finish.
-			logging.Log.Warnf("Failed to check for a newer vuls2 db, keeping the current one. err: %+v", err)
-			willDownload = false
-		case !newer:
-			logging.Log.Debugf("vuls2 db is up to date. repository: %s", d.conf.Repository)
-			willDownload = false
-		}
-	}
-
-	if !willDownload {
-		if d.Ready() {
-			// Nothing to fetch and something to serve: there is nothing to do.
-			return nil
-		}
-		return d.OpenLocal()
-	}
-
-	return d.adopt(d.conf)
-}
-
-// adopt opens the db conf points at — downloading it first if conf allows and
-// one is due — records its digest for the reports requests will produce, and
-// marks it ready. The handle is closed again immediately: it exists only to
-// prove the db is usable and to read its metadata.
-func (d *SharedDB) adopt(conf config.Vuls2Conf) error {
 	sesh, digest, err := openSession(conf, d.noProgress, false)
 	if err != nil {
 		return xerrors.Errorf("Failed to open vuls2 db. err: %w", err)
@@ -159,15 +143,148 @@ func (d *SharedDB) adopt(conf config.Vuls2Conf) error {
 	}
 	sesh.Cache().Close()
 
-	// Safe to write here and nowhere else: Prepare and Run are the only callers
-	// and they are one goroutine, and this runs before any request opens the db
-	// it describes.
+	// Prepare and Run, one goroutine, are the only callers in server mode. After
+	// a refresh this write races with the requests that copy config.Conf into
+	// their report (detector.go): a report can carry the previous digest, and
+	// the race detector would flag it. Known since this was added; holding the
+	// digest in SharedDB under mu would end it.
 	config.Conf.Vuls2.Digest = digest
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.ready = true
 	return nil
+}
+
+// Reload adopts a db for subsequent requests: with none serving yet, the one on
+// disk, downloading one first if it is missing or due; with one serving, a db
+// the repository holds under another digest, which it downloads. The db already
+// on disk keeps serving for the whole fetch, and keeps serving if the fetch
+// fails — a refresh that cannot complete must not take a working db away.
+//
+// Only Prepare and Run call this, so at most one fetch is ever in flight.
+func (d *SharedDB) Reload(ctx context.Context) error {
+	if d.reopen {
+		// The db on disk is the one the repository holds now, so nothing below
+		// would find a reason to adopt it, and the digest recorded for reports
+		// would stay the previous db's until a restart.
+		if err := d.OpenLocal(); err != nil {
+			return xerrors.Errorf("Failed to adopt the fetched vuls2 db. err: %w", err)
+		}
+		d.reopen = false
+	}
+
+	ready := d.Ready()
+	// remote is the digest the repository resolved to, which is what a failed
+	// fetch is remembered by. It is empty when the registry was not asked.
+	remote, willDownload, err := shouldRefresh(ready, d.conf.SkipUpdate,
+		func() (bool, error) { return shouldDownload(d.conf, time.Now()) },
+		func() (string, bool, error) { return d.checkRemote(ctx) })
+	if err != nil {
+		if !ready {
+			return xerrors.Errorf("Failed to check whether to download vuls2 db. err: %w", err)
+		}
+		// A repository this process cannot resolve is one it cannot download
+		// gigabytes from either, so keep serving and retry on the next check
+		// rather than starting a fetch that is unlikely to finish.
+		logging.Log.Warnf("Failed to check for a newer vuls2 db, keeping the current one. err: %+v", err)
+		return nil
+	}
+
+	if !willDownload {
+		if ready {
+			// Nothing to fetch and something to serve: there is nothing to do.
+			return nil
+		}
+		return d.OpenLocal()
+	}
+
+	// With nothing to serve, Prepare's own retry interval paces the attempts and
+	// there is no db to fall back on, so only a refresh waits out a failure.
+	if ready && d.failed.holds(remote, time.Now()) {
+		logging.Log.Infof("Not fetching vuls2 db again before %s, the last attempt failed. repository: %s, digest: %s", d.failed.at.Add(fetchRetryDelay).Format(time.RFC3339), d.conf.Repository, remote)
+		return nil
+	}
+
+	// Fetch here rather than through newDBConfig: it would ask shouldDownload
+	// again, and its timestamp rules would turn down the db shouldRefresh just
+	// found.
+	//
+	// It fetches the digest that was compared, not the tag again: the tag can
+	// move in between, and a failure must be remembered under what was
+	// downloaded.
+	conf := d.conf
+	conf.Repository = pinRepository(conf.Repository, remote)
+	if err := fetchDB(conf, d.noProgress); err != nil {
+		if ready {
+			d.failed = failedFetch{digest: remote, at: time.Now()}
+		}
+		return xerrors.Errorf("Failed to fetch vuls2 db. err: %w", err)
+	}
+	d.failed = failedFetch{}
+	if err := d.OpenLocal(); err != nil {
+		d.reopen = true
+		return xerrors.Errorf("Failed to adopt the fetched vuls2 db. err: %w", err)
+	}
+	return nil
+}
+
+// checkRemote asks the repository whether it holds a db other than the one on
+// disk, and returns the digest it resolved to. The digest is empty when the
+// registry was not asked: a db built locally carries no digest to compare, so
+// the clock decides for it, as it does before a db is serving, rather than the
+// first tick replacing a db the operator put there.
+func (d *SharedDB) checkRemote(ctx context.Context) (string, bool, error) {
+	// Bounded: a registry that accepts the connection and never answers would
+	// otherwise hold the refresher, and the db, still for good. The download
+	// that may follow is not bounded: fetch takes no context.
+	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+	defer cancel()
+	digest, newer, err := hasNewerRemote(rctx, d.conf)
+	if err != nil {
+		return "", false, err
+	}
+	if digest == "" {
+		due, err := shouldDownload(d.conf, time.Now())
+		return "", due, err
+	}
+	if !newer {
+		logging.Log.Debugf("vuls2 db is up to date. repository: %s, digest: %s", d.conf.Repository, digest)
+	}
+	return digest, newer, nil
+}
+
+// pinRepository returns repository pinned to digest, so that a fetch downloads
+// exactly the manifest that was compared. A repository already pinned, or an
+// empty digest (the registry was not asked), leaves it as it is.
+func pinRepository(repository, digest string) string {
+	if digest == "" || strings.Contains(repository, "@") {
+		return repository
+	}
+	return repository + "@" + digest
+}
+
+// shouldRefresh decides whether Reload downloads a db, and returns the digest
+// hasNewer resolved, empty when the registry was not asked. due is
+// shouldDownload's verdict and hasNewer is checkRemote's; each is only called
+// when its answer decides.
+//
+// With nothing serving yet there is nothing to compare, so due alone decides.
+// Once a db is serving, the registry decides instead of the clock, and it is
+// asked on every check: shouldDownload's timestamps cannot tell that the tag
+// moved, so they both re-fetch a nightly db that was not rebuilt and hold back
+// for hours one that was rebuilt early. A manifest resolve costs one request,
+// cheap enough for a server to make on every tick. SkipUpdate still bars any
+// download, and the registry is not asked then.
+func shouldRefresh(ready, skipUpdate bool, due func() (bool, error), hasNewer func() (string, bool, error)) (string, bool, error) {
+	if !ready {
+		willDownload, err := due()
+		return "", willDownload, err
+	}
+	if skipUpdate {
+		return "", false, nil
+	}
+	return hasNewer()
 }
 
 // Prepare gets a db ready to serve from and does not return until there is one
@@ -200,13 +317,15 @@ func (d *SharedDB) Prepare(ctx context.Context, retryInterval time.Duration) err
 	}
 }
 
-// Run keeps the db current until ctx is done, re-checking every interval whether
-// a newer one is due. It expects Prepare to have adopted one already, and runs
-// in the background so a refresh never blocks a request.
+// Run keeps the db current until ctx is done, asking the repository every
+// interval whether it holds a db under another digest. It expects Prepare to
+// have adopted one already, and runs in the background so a refresh never
+// blocks a request.
 //
-// A failure is logged and retried on the next tick rather than propagated: the
-// point of the interval is that a fetch that keeps failing is retried at a
-// bounded rate, instead of being restarted by every request that arrives.
+// A failure is logged rather than propagated, and the next tick asks again:
+// the interval bounds how often the repository is asked, and a fetch that
+// failed is not tried again for the same digest before fetchRetryDelay,
+// instead of being restarted by every request that arrives.
 func (d *SharedDB) Run(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
