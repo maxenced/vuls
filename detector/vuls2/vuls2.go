@@ -126,10 +126,8 @@ type Session struct {
 
 	// recordDigest records the db's digest on the global config when the db is
 	// opened, so the report this run produces says which db produced it. Server
-	// mode turns it off on the sessions it hands to requests: SharedDB has
-	// already recorded the digest of the db they are about to open, and letting
-	// concurrent requests write a global that detector.DetectPkgCves reads would
-	// be a data race.
+	// mode turns it off on the sessions it hands to requests: they run
+	// concurrently, and each writing the global would race the others.
 	recordDigest bool
 
 	sesh *session.Session
@@ -205,8 +203,9 @@ func withDefaults(vuls2Conf config.Vuls2Conf) (config.Vuls2Conf, error) {
 //
 // The db's digest comes back alongside the session rather than being recorded
 // on the global config here, because who may write that global depends on the
-// caller: a report run is alone in the process, while a server has concurrent
-// requests reading it and records it once, from the goroutine that owns the db.
+// caller: a report run is alone in the process, while a server's requests run
+// concurrently and must not write it; SharedDB records it from the one
+// goroutine that owns the db, each time it adopts one.
 func openSession(vuls2Conf config.Vuls2Conf, noProgress, withCache bool) (*session.Session, *string, error) {
 	vuls2Conf, err := withDefaults(vuls2Conf)
 	if err != nil {

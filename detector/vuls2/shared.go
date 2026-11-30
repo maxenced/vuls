@@ -108,9 +108,8 @@ func (d *SharedDB) Ready() bool {
 //
 // SkipUpdate is forced on, which is what keeps fetching off the request path: a
 // server reachable before its first fetch finishes fails the request instead of
-// starting a fetch of its own. The digest is not recorded either — SharedDB
-// recorded it for the db this session is about to open, and concurrent requests
-// writing that global would race the config copy DetectPkgCves makes.
+// starting a fetch of its own. The digest is not recorded either: requests run
+// concurrently, and each writing that global would race the others.
 func (d *SharedDB) Acquire() *Session {
 	conf := d.conf
 	conf.SkipUpdate = true
@@ -127,8 +126,10 @@ func (d *SharedDB) Acquire() *Session {
 // anything for the length of a multi-gigabyte fetch. Bringing it up to date is
 // then the refresher's job, and happens with requests being served throughout.
 //
-// It records the db's digest for the reports requests will produce and marks it
-// ready. Reload goes through here too once a fetch has put a new db in place.
+// It records the db's digest on the global config, as a vuls report run does,
+// and marks it ready. No server response carries that digest today: server.go
+// never fills r.Config.Report. Reload goes through here too once a fetch has
+// put a new db in place.
 func (d *SharedDB) OpenLocal() error {
 	// SkipUpdate is what tells newDBConfig to open whatever is there and to
 	// refuse rather than download when it is missing or the wrong schema.
@@ -143,11 +144,10 @@ func (d *SharedDB) OpenLocal() error {
 	}
 	sesh.Cache().Close()
 
-	// Prepare and Run, one goroutine, are the only callers in server mode. After
-	// a refresh this write races with the requests that copy config.Conf into
-	// their report (detector.go): a report can carry the previous digest, and
-	// the race detector would flag it. Known since this was added; holding the
-	// digest in SharedDB under mu would end it.
+	// Prepare and Run, one goroutine, are the only callers in server mode, and
+	// no request reads this field: the only copy of config.Conf into a report is
+	// in detector.Detect, which vuls report and vuls tui call, never the server.
+	// One writer and no concurrent reader, so no race.
 	config.Conf.Vuls2.Digest = digest
 
 	d.mu.Lock()
@@ -166,8 +166,8 @@ func (d *SharedDB) OpenLocal() error {
 func (d *SharedDB) Reload(ctx context.Context) error {
 	if d.reopen {
 		// The db on disk is the one the repository holds now, so nothing below
-		// would find a reason to adopt it, and the digest recorded for reports
-		// would stay the previous db's until a restart.
+		// would find a reason to adopt it, and config.Conf.Vuls2.Digest would
+		// stay the previous db's until a restart.
 		if err := d.OpenLocal(); err != nil {
 			return xerrors.Errorf("Failed to adopt the fetched vuls2 db. err: %w", err)
 		}

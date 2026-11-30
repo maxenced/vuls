@@ -474,7 +474,8 @@ func TestSharedDB_ReloadLocalDBFollowsClock(t *testing.T) {
 
 // TestSharedDB_ReloadReopensFetchedDB: a fetch that put a new db in place but
 // failed to adopt it leaves the registry and the disk agreeing, so only the
-// reopen flag makes the next Reload record the new db's digest for reports.
+// reopen flag makes the next Reload record the new db's digest on the global
+// config.
 func TestSharedDB_ReloadReopensFetchedDB(t *testing.T) {
 	saved := config.Conf.Vuls2.Digest
 	t.Cleanup(func() { config.Conf.Vuls2.Digest = saved })
@@ -509,7 +510,7 @@ func TestSharedDB_ReloadReopensFetchedDB(t *testing.T) {
 	}
 }
 
-// recordedDigest is the digest reports will carry, empty when none is recorded.
+// recordedDigest is config.Conf.Vuls2.Digest, empty when none is recorded.
 func recordedDigest() string {
 	if config.Conf.Vuls2.Digest == nil {
 		return ""
