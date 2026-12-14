@@ -757,6 +757,19 @@ func compareSource(a, b source) int {
 	)
 }
 
+// otherDebianSecurityTracker returns the other of the two Debian Security
+// Tracker sources, and false for any other source.
+func otherDebianSecurityTracker(id sourceTypes.SourceID) (sourceTypes.SourceID, bool) {
+	switch id {
+	case sourceTypes.DebianSecurityTrackerSalsa:
+		return sourceTypes.DebianSecurityTrackerAPI, true
+	case sourceTypes.DebianSecurityTrackerAPI:
+		return sourceTypes.DebianSecurityTrackerSalsa, true
+	default:
+		return "", false
+	}
+}
+
 func compareSourceID(e ecosystemTypes.Ecosystem, a, b sourceTypes.SourceID) int {
 	et, _, _ := strings.Cut(string(e), ":")
 
@@ -832,11 +845,18 @@ func compareSourceID(e ecosystemTypes.Ecosystem, a, b sourceTypes.SourceID) int 
 		}
 		return cmp.Compare(preferenceFn(a), preferenceFn(b))
 	case ecosystemTypes.EcosystemTypeDebian:
+		// The two tracker sources carry the same package statuses: salsa is
+		// the tracker's repository, the API its export, which also covers
+		// fewer releases. When both report a package, the API is taken to be
+		// the fresher one. What only salsa reports still comes from salsa:
+		// older releases, DSA and DLA (postConvert), and a package the API
+		// no longer reports, such as one fixed since on a host already
+		// updated.
 		preferenceFn := func(sourceID sourceTypes.SourceID) int {
 			switch sourceID {
-			case sourceTypes.DebianSecurityTrackerSalsa:
-				return 5
 			case sourceTypes.DebianSecurityTrackerAPI:
+				return 5
+			case sourceTypes.DebianSecurityTrackerSalsa:
 				return 4
 			case sourceTypes.DebianOVAL:
 				return 3
