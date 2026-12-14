@@ -8801,6 +8801,211 @@ func Test_postConvert(t *testing.T) {
 			},
 		},
 		{
+			// Both tracker sources know the CVE and the package. salsa is the
+			// older of the two here: it still says unfixed, and it alone
+			// carries the DSA.
+			name: "debian: tracker api gives the package status, salsa its advisory",
+			args: args{
+				scanned: scanTypes.ScanResult{
+					OSPackages: []scanTypes.OSPackage{
+						{
+							Name:       "exim4-base",
+							Version:    "4.96-15+deb12u11",
+							SrcName:    "exim4",
+							SrcVersion: "4.96-15+deb12u11",
+						},
+					},
+				},
+				detected: detectTypes.DetectResult{
+					Detected: []detectTypes.VulnerabilityData{
+						{
+							ID: "CVE-2025-0001",
+							Advisories: []dbTypes.VulnerabilityDataAdvisory{
+								{
+									ID: "DSA-9999-1",
+									Contents: map[sourceTypes.SourceID]map[dataTypes.RootID][]advisoryTypes.Advisory{
+										sourceTypes.DebianSecurityTrackerSalsa: {
+											dataTypes.RootID("CVE-2025-0001"): []advisoryTypes.Advisory{
+												{
+													Content: advisoryContentTypes.Content{
+														ID:          "DSA-9999-1",
+														Description: "exim4 security update",
+														Published:   new(time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)),
+													},
+													Segments: []segmentTypes.Segment{
+														{
+															Ecosystem: ecosystemTypes.Ecosystem("debian:12"),
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+							Vulnerabilities: []dbTypes.VulnerabilityDataVulnerability{
+								{
+									ID: "CVE-2025-0001",
+									Contents: map[sourceTypes.SourceID]map[dataTypes.RootID][]vulnerabilityTypes.Vulnerability{
+										sourceTypes.DebianSecurityTrackerSalsa: {
+											dataTypes.RootID("CVE-2025-0001"): {
+												{
+													Content: vulnerabilityContentTypes.Content{
+														ID:          "CVE-2025-0001",
+														Description: "salsa description",
+													},
+													Segments: []segmentTypes.Segment{
+														{
+															Ecosystem: ecosystemTypes.Ecosystem("debian:12"),
+														},
+													},
+												},
+											},
+										},
+										sourceTypes.DebianSecurityTrackerAPI: {
+											dataTypes.RootID("CVE-2025-0001"): {
+												{
+													Content: vulnerabilityContentTypes.Content{
+														ID:          "CVE-2025-0001",
+														Description: "api description",
+													},
+													Segments: []segmentTypes.Segment{
+														{
+															Ecosystem: ecosystemTypes.Ecosystem("debian:12"),
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+							Detections: []detectTypes.VulnerabilityDataDetection{
+								{
+									Ecosystem: ecosystemTypes.Ecosystem("debian:12"),
+									Contents: map[sourceTypes.SourceID][]conditionTypes.FilteredCondition{
+										sourceTypes.DebianSecurityTrackerSalsa: {
+											{
+												Criteria: criteriaTypes.FilteredCriteria{
+													Operator: criteriaTypes.CriteriaOperatorTypeOR,
+													Criterions: []criterionTypes.FilteredCriterion{
+														{
+															Criterion: criterionTypes.Criterion{
+																Type: criterionTypes.CriterionTypeVersion,
+																Version: new(versioncriterionTypes.Criterion{
+																	Vulnerable: true,
+																	FixStatus: new(vcFixStatusTypes.FixStatus{
+																		Class: vcFixStatusTypes.ClassUnfixed,
+																	}),
+																	Package: vcPackageTypes.Package{
+																		Type: vcPackageTypes.PackageTypeSource,
+																		Source: &vcSourcePackageTypes.Package{
+																			Name: "exim4",
+																		},
+																	},
+																}),
+															},
+															Accepts: criterionTypes.AcceptQueries{
+																Version: []int{0},
+															},
+														},
+													},
+												},
+											},
+										},
+										sourceTypes.DebianSecurityTrackerAPI: {
+											{
+												Criteria: criteriaTypes.FilteredCriteria{
+													Operator: criteriaTypes.CriteriaOperatorTypeOR,
+													Criterions: []criterionTypes.FilteredCriterion{
+														{
+															Criterion: criterionTypes.Criterion{
+																Type: criterionTypes.CriterionTypeVersion,
+																Version: new(versioncriterionTypes.Criterion{
+																	Vulnerable: true,
+																	FixStatus: new(vcFixStatusTypes.FixStatus{
+																		Class: vcFixStatusTypes.ClassFixed,
+																	}),
+																	Package: vcPackageTypes.Package{
+																		Type: vcPackageTypes.PackageTypeSource,
+																		Source: &vcSourcePackageTypes.Package{
+																			Name: "exim4",
+																		},
+																	},
+																	Affected: &vcAffectedTypes.Affected{
+																		Type: vcAffectedRangeTypes.RangeTypeDPKG,
+																		Range: []vcAffectedRangeTypes.Range{
+																			{
+																				LessThan: "4.96-15+deb12u12",
+																			},
+																		},
+																		Fixed: []string{"4.96-15+deb12u12"},
+																	},
+																}),
+															},
+															Accepts: criterionTypes.AcceptQueries{
+																Version: []int{0},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: models.VulnInfos{
+				"CVE-2025-0001": {
+					CveID: "CVE-2025-0001",
+					Confidences: models.Confidences{
+						{
+							Score:           100,
+							DetectionMethod: "DebianSecurityTrackerMatch",
+						},
+					},
+					AffectedPackages: models.PackageFixStatuses{
+						{
+							Name:        "exim4-base",
+							FixedIn:     "4.96-15+deb12u12",
+							NotFixedYet: false,
+						},
+					},
+					DistroAdvisories: models.DistroAdvisories{
+						{
+							AdvisoryID:  "DSA-9999-1",
+							Description: "exim4 security update",
+							Issued:      time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC),
+							Updated:     time.Date(1000, time.January, 1, 0, 0, 0, 0, time.UTC),
+						},
+					},
+					CveContents: models.CveContents{
+						models.DebianSecurityTracker: []models.CveContent{
+							{
+								Type:       models.DebianSecurityTracker,
+								CveID:      "CVE-2025-0001",
+								Summary:    "api description",
+								SourceLink: "https://security-tracker.debian.org/tracker/CVE-2025-0001",
+								References: models.References{
+									{
+										Link:   "https://security-tracker.debian.org/tracker/DSA-9999-1",
+										Source: "DEBIAN",
+										RefID:  "DSA-9999-1",
+									},
+								},
+								Published:    time.Date(1000, time.January, 1, 0, 0, 0, 0, time.UTC),
+								LastModified: time.Date(1000, time.January, 1, 0, 0, 0, 0, time.UTC),
+								Optional:     map[string]string{"vuls2-sources": `[{"root_id":"CVE-2025-0001","source_id":"debian-security-tracker-salsa","segment":{"ecosystem":"debian:12"}},{"root_id":"CVE-2025-0001","source_id":"debian-security-tracker-api","segment":{"ecosystem":"debian:12"}}]`},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
 			name: "microsoft kb detection: unapplied",
 			args: args{
 				scanned: scanTypes.ScanResult{

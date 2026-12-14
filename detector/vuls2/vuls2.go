@@ -850,6 +850,75 @@ func postConvert(scanned scanTypes.ScanResult, detected detectResult, fsToOrigin
 			vim[vi.CveID] = base
 		}
 	}
+
+	// The two Debian Security Tracker sources describe the same CVEs, and
+	// comparePack gives every package they share to the better ranked one.
+	// The other, left with no package of a CVE, is skipped above, its
+	// advisories with it: the DSA and DLA of a CVE, which only salsa
+	// carries, would go when the API wins. They are kept, with their
+	// reference in the tracker's content, when the other tracker source won
+	// a package of the CVE in the same ecosystem.
+	for src, vd := range m {
+		other, ok := otherDebianSecurityTracker(src.SourceID)
+		if !ok {
+			continue
+		}
+		cctype := toCveContentType(src.Segment.Ecosystem, src.SourceID)
+		for _, vi := range vd.vulninfos {
+			if len(vi.DistroAdvisories) == 0 || slices.Contains(vd.detectableCveIDs, vi.CveID) {
+				continue
+			}
+			wonByOther := false
+			for _, p := range am[vi.CveID].packm {
+				if p.sourceID == other && p.ecosystem == src.Segment.Ecosystem {
+					wonByOther = true
+					break
+				}
+			}
+			base, ok := vim[vi.CveID]
+			if !wonByOther || !ok {
+				continue
+			}
+			for _, da := range vi.DistroAdvisories {
+				base.DistroAdvisories.AppendIfMissing(&da)
+
+				ar, err := advisoryReference(src.Segment.Ecosystem, src.SourceID, da)
+				if err != nil {
+					return nil, xerrors.Errorf("Failed to get advisory reference. err: %w", err)
+				}
+				for i, cc := range base.CveContents[cctype] {
+					if slices.ContainsFunc(cc.References, func(r models.Reference) bool {
+						return r.Link == ar.Link && r.Source == ar.Source && r.RefID == ar.RefID && slices.Equal(r.Tags, ar.Tags)
+					}) {
+						continue
+					}
+					cc.References = append(slices.Clone(cc.References), ar)
+
+					// The content now carries something of this source: say
+					// so in its trace, as mergeVulnInfo does.
+					if trace, ok := cc.Optional["vuls2-sources"]; ok {
+						var srcs []source
+						if err := json.Unmarshal([]byte(trace), &srcs); err != nil {
+							return nil, xerrors.Errorf("Failed to unmarshal sources. err: %w", err)
+						}
+						if !slices.Contains(srcs, src) {
+							srcs = append(srcs, src)
+							slices.SortFunc(srcs, compareSource)
+						}
+						bs, err := json.Marshal(srcs)
+						if err != nil {
+							return nil, xerrors.Errorf("Failed to marshal sources. err: %w", err)
+						}
+						cc.Optional = maps.Clone(cc.Optional)
+						cc.Optional["vuls2-sources"] = string(bs)
+					}
+					base.CveContents[cctype][i] = cc
+				}
+			}
+			vim[vi.CveID] = base
+		}
+	}
+
 	for _, vi := range vim {
 		// Keep ps nil when there are no affected packages — skip the
 		// allocation and stay consistent with the in-memory convention that
